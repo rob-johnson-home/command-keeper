@@ -1,0 +1,1544 @@
+#!/usr/bin/env python3
+"""command-keeper: save shell commands, organise them with keywords, recall them.
+
+Keys (see shell/command-keeper.bash and README.md):
+  Ctrl+S  save the command currently being typed, with keywords
+  Ctrl+R  search saved commands; Enter appends the selection to the current
+          line (Ctrl+T replaces the line), ready to press Enter and run
+
+Storage:  $XDG_DATA_HOME/command-keeper/commands.json  (default
+~/.local/share/command-keeper/commands.json), overridable with the
+COMMAND_KEEPER_FILE / COMMAND_KEEPER_HOME environment variables or --store.
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import termios
+    import tty as ttymod
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    termios = None  # type: ignore[assignment]
+    ttymod = None  # type: ignore[assignment]
+
+VERSION = "1.0.0"
+DATA_VERSION = 1
+SHELL_EXTS = {"bash": "bash", "zsh": "zsh", "fish": "fish"}
+
+
+class StoreError(Exception):
+    """Raised for storage problems the user should see verbatim."""
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_timestamp(value) -> float:
+    if not value:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.timestamp()
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def normalize_command(command: str) -> str:
+    command = (command or "").strip()
+    if not command:
+        raise ValueError("command must not be empty")
+    return command
+
+
+def parse_keywords(value) -> list:
+    """Turn None / a string / an iterable of strings into clean keywords.
+
+    Splits on commas, semicolons and whitespace; lower-cases; strips a
+    leading '#'; de-duplicates while preserving order.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = [value]
+    else:
+        parts = list(value)
+    result: list = []
+    for part in parts:
+        for token in re.split(r"[\s,;]+", str(part)):
+            token = token.strip().strip("\"'").lstrip("#").strip()
+            if not token:
+                continue
+            token = token.lower()
+            if token not in result:
+                result.append(token)
+    return result
+
+
+def merge_keywords(*groups) -> list:
+    out: list = []
+    for group in groups:
+        for kw in parse_keywords(group):
+            if kw not in out:
+                out.append(kw)
+    return out
+
+
+_WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time",
+             "stdbuf", "xargs"}
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def suggest_keywords(command: str) -> list:
+    """Heuristic keywords for a command, used to pre-fill the save prompt.
+
+    e.g. 'sudo docker compose up -d' -> ['docker', 'compose', 'up']
+         'git checkout -b feature/x' -> ['git', 'checkout']
+         'cat app.log | grep error'  -> ['cat', 'app.log', 'grep', 'error']
+    """
+    suggested: list = []
+
+    def add(word):
+        word = (word or "").strip().strip("\"'").lower()
+        if word and word not in suggested:
+            suggested.append(word)
+
+    segments = re.split(r"&&|\|\||[|;]", command or "")
+    for segment in segments[:3]:
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            tokens = segment.split()
+        idx = 0
+        # Skip leading VAR=value assignments and wrapper commands.
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if _ASSIGN_RE.match(tok):
+                idx += 1
+                continue
+            if tok in _WRAPPERS:
+                idx += 1
+                if tok == "timeout" and idx < len(tokens) and \
+                        re.match(r"^[0-9.]+[smhd]?$", tokens[idx]):
+                    idx += 1
+                continue
+            break
+        if idx >= len(tokens):
+            continue
+        prog = tokens[idx].rstrip("/")
+        add(os.path.basename(prog) or prog)
+        idx += 1
+        positionals = 0
+        while idx < len(tokens) and positionals < 2:
+            tok = tokens[idx]
+            if tok.startswith("-"):
+                break
+            if re.match(r"^[A-Za-z0-9_]", tok):
+                add(tok)
+            positionals += 1
+            idx += 1
+        for tok in tokens[idx:]:
+            if tok.startswith("--"):
+                name = tok[2:].split("=")[0]
+                if name:
+                    add(name)
+                break
+        if len(suggested) >= 6:
+            break
+    return suggested[:6]
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+_WORD_RE = re.compile(r"[a-z0-9_+./-]+")
+
+
+def score_entry(entry: dict, tokens: list, phrase: str) -> int | None:
+    """Score an entry against query tokens. None = no match (AND semantics).
+
+    Keyword matches outweigh command matches; exact beats substring beats
+    fuzzy subsequence.
+    """
+    if not tokens:
+        return 0
+    cmd = entry["command"].lower()
+    kws = [k.lower() for k in entry.get("keywords", [])]
+    words = _WORD_RE.findall(cmd)
+    joined = " ".join(kws + [cmd])
+    score = 0
+    for tok in tokens:
+        if tok in kws:
+            score += 100
+        elif any(tok in kw for kw in kws):
+            score += 60
+        elif tok in words:
+            score += 40
+        elif tok in cmd:
+            score += 25
+        elif _is_subsequence(tok, joined):
+            score += 8
+        else:
+            return None
+    if len(tokens) > 1 and phrase:
+        if phrase in " ".join(kws):
+            score += 30
+        if phrase in cmd:
+            score += 20
+    return score
+
+
+def display_width(text: str) -> int:
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def truncate_display(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if display_width(text) <= width:
+        return text
+    out = []
+    used = 0
+    for ch in text:
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used + w > width - 1:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + "…"
+
+
+# --------------------------------------------------------------------------
+# Storage
+# --------------------------------------------------------------------------
+
+def default_store_path() -> Path:
+    env_file = os.environ.get("COMMAND_KEEPER_FILE")
+    if env_file:
+        return Path(env_file).expanduser()
+    env_home = os.environ.get("COMMAND_KEEPER_HOME")
+    if env_home:
+        return Path(env_home).expanduser() / "commands.json"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    return base / "command-keeper" / "commands.json"
+
+
+class Store:
+    def __init__(self, path=None):
+        self.path = Path(path).expanduser() if path else default_store_path()
+
+    # -- persistence -------------------------------------------------------
+    def load(self) -> dict:
+        if not self.path.exists():
+            return {"version": DATA_VERSION, "next_id": 1, "commands": []}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            backup = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
+            try:
+                shutil.copy2(self.path, backup)
+                hint = f" A backup was copied to {backup}."
+            except OSError:
+                hint = ""
+            raise StoreError(
+                f"{self.path} is not valid JSON ({exc}).{hint} "
+                "Fix it, or delete/rename it to start again.") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("commands"), list):
+            raise StoreError(f"{self.path} has an unrecognised format.")
+        entries = []
+        for raw in data["commands"]:
+            if not isinstance(raw, dict) or not str(raw.get("command", "")).strip():
+                continue
+            entries.append({
+                "id": int(raw.get("id") or 0),
+                "command": str(raw["command"]),
+                "keywords": parse_keywords(raw.get("keywords") or []),
+                "created_at": raw.get("created_at") or now_iso(),
+                "updated_at": raw.get("updated_at") or now_iso(),
+                "last_used_at": raw.get("last_used_at"),
+                "use_count": int(raw.get("use_count") or 0),
+            })
+        entries.sort(key=lambda e: e["id"])
+        next_id = data.get("next_id")
+        if not isinstance(next_id, int) or next_id <= (entries[-1]["id"] if entries else 0):
+            next_id = (entries[-1]["id"] + 1) if entries else 1
+        return {"version": DATA_VERSION, "next_id": next_id, "commands": entries}
+
+    def save(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent), prefix=f".{self.path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    @contextmanager
+    def locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    # -- queries ------------------------------------------------------------
+    def all(self) -> list:
+        return self.load()["commands"]
+
+    def get(self, ref) -> dict:
+        text = str(ref).strip().lstrip("#")
+        entries = self.all()
+        if text.isdigit():
+            wanted = int(text)
+            for entry in entries:
+                if entry["id"] == wanted:
+                    return entry
+        else:
+            for entry in entries:
+                if entry["command"] == text:
+                    return entry
+            matches = [e for e in entries if text and text in e["command"]]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise KeyError(
+                    f"{ref!r} matches {len(matches)} commands; "
+                    "use a numeric #id from 'command-keeper list'")
+        raise KeyError(f"no saved command with id {ref!r} (see 'command-keeper list')")
+
+    def search(self, query: str, limit: int | None = None) -> list:
+        tokens = [t.lower() for t in re.split(r"\s+", (query or "").strip()) if t]
+        phrase = " ".join(tokens)
+        scored = []
+        for entry in self.all():
+            score = score_entry(entry, tokens, phrase)
+            if score is not None:
+                scored.append((score, entry))
+        scored.sort(key=lambda pair: (
+            -pair[0],
+            -pair[1].get("use_count", 0),
+            -parse_timestamp(pair[1].get("last_used_at")),
+            pair[1]["id"],
+        ))
+        results = [entry for _, entry in scored]
+        return results if limit is None else results[:limit]
+
+    def by_keyword(self, keyword: str) -> list:
+        wanted = parse_keywords(keyword)
+        if not wanted:
+            return []
+        return [e for e in self.all() if wanted[0] in e.get("keywords", [])]
+
+    # -- mutations ------------------------------------------------------------
+    def add(self, command: str, keywords=None):
+        """Add a command, or merge keywords if it is already saved.
+
+        Returns (entry, created).
+        """
+        command = normalize_command(command)
+        new_kws = parse_keywords(keywords)
+        with self.locked():
+            data = self.load()
+            for entry in data["commands"]:
+                if entry["command"] == command:
+                    entry["keywords"] = merge_keywords(entry["keywords"], new_kws)
+                    entry["updated_at"] = now_iso()
+                    self.save(data)
+                    return entry, False
+            entry = {
+                "id": data["next_id"],
+                "command": command,
+                "keywords": new_kws,
+                "created_at": now_iso(),
+                "updated_at": now_iso(),
+                "last_used_at": None,
+                "use_count": 0,
+            }
+            data["commands"].append(entry)
+            data["next_id"] += 1
+            self.save(data)
+            return entry, True
+
+    def record_use(self, entry_id: int) -> None:
+        with self.locked():
+            data = self.load()
+            for entry in data["commands"]:
+                if entry["id"] == entry_id:
+                    entry["use_count"] += 1
+                    entry["last_used_at"] = now_iso()
+                    entry["updated_at"] = now_iso()
+                    self.save(data)
+                    return
+
+    def update(self, entry_id, command=None, keywords=None) -> dict:
+        entry_id = self.get(entry_id)["id"]  # accept "3", "#3", ints, exact text
+        with self.locked():
+            data = self.load()
+            for entry in data["commands"]:
+                if entry["id"] == entry_id:
+                    if command is not None:
+                        entry["command"] = normalize_command(command)
+                    if keywords is not None:
+                        entry["keywords"] = parse_keywords(keywords)
+                    entry["updated_at"] = now_iso()
+                    self.save(data)
+                    return entry
+            raise KeyError(f"no saved command with id {entry_id}")
+
+    def tag(self, entry_id, keywords) -> dict:
+        entry = self.get(entry_id)
+        return self.update(entry["id"],
+                           keywords=merge_keywords(entry["keywords"], keywords))
+
+    def untag(self, entry_id, keywords) -> dict:
+        entry = self.get(entry_id)
+        drop = set(parse_keywords(keywords))
+        return self.update(entry["id"],
+                            keywords=[k for k in entry["keywords"] if k not in drop])
+
+    def rename_keyword(self, old: str, new: str) -> int:
+        old_list, new_list = parse_keywords(old), parse_keywords(new)
+        if not old_list or not new_list:
+            raise ValueError("keywords must not be empty")
+        old_kw, new_kw = old_list[0], new_list[0]
+        if old_kw == new_kw:
+            return 0
+        changed = 0
+        with self.locked():
+            data = self.load()
+            for entry in data["commands"]:
+                if old_kw in entry["keywords"]:
+                    entry["keywords"] = merge_keywords(
+                        [new_kw if k == old_kw else k for k in entry["keywords"]])
+                    entry["updated_at"] = now_iso()
+                    changed += 1
+            if changed:
+                self.save(data)
+        return changed
+
+    def delete(self, refs) -> list:
+        entries = [self.get(ref) for ref in refs]
+        ids = {e["id"] for e in entries}
+        with self.locked():
+            data = self.load()
+            data["commands"] = [e for e in data["commands"] if e["id"] not in ids]
+            self.save(data)
+        return entries
+
+    def import_data(self, data) -> tuple:
+        if isinstance(data, list):
+            raw_entries = data
+        elif isinstance(data, dict):
+            raw_entries = data.get("commands") or []
+        else:
+            raise StoreError("import file must be a JSON object with a 'commands' list")
+        added = merged = 0
+        with self.locked():
+            store = self.load()
+            by_command = {e["command"]: e for e in store["commands"]}
+            for raw in raw_entries:
+                if not isinstance(raw, dict) or not str(raw.get("command", "")).strip():
+                    continue
+                command = normalize_command(str(raw["command"]))
+                kws = parse_keywords(raw.get("keywords") or [])
+                if command in by_command:
+                    entry = by_command[command]
+                    entry["keywords"] = merge_keywords(entry["keywords"], kws)
+                    entry["use_count"] = max(entry.get("use_count", 0),
+                                             int(raw.get("use_count") or 0))
+                    entry["updated_at"] = now_iso()
+                    merged += 1
+                else:
+                    entry = {
+                        "id": store["next_id"],
+                        "command": command,
+                        "keywords": kws,
+                        "created_at": raw.get("created_at") or now_iso(),
+                        "updated_at": raw.get("updated_at") or now_iso(),
+                        "last_used_at": raw.get("last_used_at"),
+                        "use_count": int(raw.get("use_count") or 0),
+                    }
+                    store["next_id"] += 1
+                    store["commands"].append(entry)
+                    by_command[command] = entry
+                    added += 1
+            self.save(store)
+        return added, merged
+
+
+# --------------------------------------------------------------------------
+# Reading a line from /dev/tty (used while a shell widget is running)
+# --------------------------------------------------------------------------
+
+def read_line_from_tty(prompt_text: str):
+    """Write prompt_text to /dev/tty and read one canonical, echoed line.
+
+    Returns the line without its trailing newline, '' for a bare Enter,
+    or None on EOF / Ctrl+C / cancellation. Falls back to stdin when
+    /dev/tty is unavailable.
+    """
+    if termios is None:
+        try:
+            sys.stderr.write(prompt_text)
+            sys.stderr.flush()
+            return _stdin_line(prompt_text)
+        except (EOFError, KeyboardInterrupt):
+            return None
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR)
+    except OSError:
+        try:
+            sys.stderr.write(prompt_text)
+            sys.stderr.flush()
+            return input().rstrip("\r\n")
+        except (EOFError, KeyboardInterrupt):
+            return None
+
+    saved = None
+    cancelled = False
+    data = bytearray()
+    try:
+        saved = termios.tcgetattr(fd)
+        raw = termios.tcgetattr(fd)
+        raw[0] |= getattr(termios, "ICRNL", 0)          # iflag
+        raw[3] |= termios.ICANON | termios.ECHO          # lflag
+        raw[6][termios.VMIN] = 1
+        raw[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, raw)
+        # NOTE: raw os.read/os.write on purpose — os.fdopen(fd, "r+") refuses
+        # non-seekable ttys, and buffered readers would over-read past the line.
+        os.write(fd, prompt_text.encode("utf-8", "replace"))
+        while True:
+            chunk = os.read(fd, 1)
+            if not chunk:      # EOF (Ctrl+D at an empty line)
+                break
+            data.extend(chunk)
+            if chunk == b"\n":
+                break
+    except (KeyboardInterrupt, InterruptedError):
+        cancelled = True
+    except OSError:
+        cancelled = True
+    finally:
+        if saved is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, saved)
+            except Exception:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if cancelled or not data:
+        return None
+    return bytes(data).decode("utf-8", "replace").rstrip("\r\n")
+
+
+def _stdin_line(prompt_text: str):
+    line = sys.stdin.readline()
+    if line == "":
+        return None
+    return line.rstrip("\r\n")
+
+
+def prompt_for_keywords(command: str):
+    """Ask for keywords on the tty. Returns list, or None if cancelled."""
+    suggested = suggest_keywords(command)
+    bracket = ", ".join(suggested) if suggested else "none"
+    text = (
+        "\ncommand-keeper: save this command?\n"
+        f"  {command}\n"
+        f"Keywords [{bracket}]  "
+        "(Enter accepts the suggestions, '-' means none, "
+        "comma/space separated): "
+    )
+    line = read_line_from_tty(text)
+    if line is None:
+        return None
+    line = line.strip()
+    if line == "-":
+        return []
+    if line == "":
+        return suggested
+    return parse_keywords(line)
+
+
+# --------------------------------------------------------------------------
+# Interactive picker (raw-mode TUI on /dev/tty, CLI only)
+# --------------------------------------------------------------------------
+
+class KeyDecoder:
+    """Turns terminal byte chunks into key events, tolerating sequences
+    split across reads. Events are tuples like ('char', 'a'), ('enter',)."""
+
+    def __init__(self):
+        self._buf = bytearray()
+
+    def pending(self) -> bool:
+        return bool(self._buf)
+
+    def feed(self, data: bytes) -> list:
+        self._buf.extend(data)
+        events = []
+        while self._buf:
+            event, consumed = self._parse_one()
+            if consumed == 0:
+                break
+            if event is not None:
+                events.append(event)
+            del self._buf[:consumed]
+        return events
+
+    def flush(self) -> list:
+        """Interpret a leftover incomplete sequence (e.g. a lone Esc)."""
+        if not self._buf:
+            return []
+        buf = bytes(self._buf)
+        self._buf.clear()
+        if buf == b"\x1b":
+            return [("cancel",)]
+        return [("ignore",)]
+
+    def _parse_one(self):
+        buf = self._buf
+        b = buf[0]
+        if b == 0x1B:
+            if len(buf) == 1:
+                return None, 0  # wait: could be Esc or a split sequence
+            second = buf[1]
+            if second == ord("["):
+                if len(buf) < 3:
+                    return None, 0
+                final = chr(buf[2])
+                simple = {"A": "up", "B": "down", "C": "right", "D": "left",
+                          "H": "home", "F": "end", "Z": "up"}
+                if final in simple:
+                    return (simple[final],), 3
+                if final.isdigit():
+                    end = buf.find(b"~")
+                    if end == -1:
+                        if len(buf) > 8:
+                            return ("ignore",), len(buf)
+                        return None, 0
+                    code = bytes(buf[2:end]).decode("ascii", "ignore")
+                    mapping = {"5": "pageup", "6": "pagedown", "1": "home",
+                               "7": "home", "8": "end", "4": "end", "3": "ignore"}
+                    return (mapping.get(code, "ignore"),), end + 1
+                return ("ignore",), 3
+            if second == ord("O"):
+                if len(buf) < 3:
+                    return None, 0
+                mapping = {ord("A"): "up", ord("B"): "down",
+                           ord("C"): "right", ord("D"): "left",
+                           ord("H"): "home", ord("F"): "end"}
+                return (mapping.get(buf[2], "ignore"),), 3
+            if second in (13, 10):  # Alt+Enter
+                return ("replace",), 2
+            return ("cancel",), 1
+        if b in (13, 10):
+            return ("enter",), 1
+        if b in (127, 8):
+            return ("backspace",), 1
+        if b == 3 or b == 7 or b == 4:       # Ctrl+C, Ctrl+G, Ctrl+D
+            return ("cancel",), 1
+        if b == 19:                            # Ctrl+S
+            return ("save_query",), 1
+        if b == 20:                            # Ctrl+T
+            return ("replace",), 1
+        if b == 16:                            # Ctrl+P
+            return ("up",), 1
+        if b == 14:                            # Ctrl+N
+            return ("down",), 1
+        if b == 21:                            # Ctrl+U
+            return ("clear_query",), 1
+        if b == 23:                            # Ctrl+W
+            return ("delete_word",), 1
+        if b < 32 or b == 0:
+            return ("ignore",), 1
+        # Printable character, possibly multi-byte UTF-8.
+        if b < 128:
+            return ("char", chr(b)), 1
+        need = 2 if b >= 0xC0 and b < 0xE0 else 3 if b < 0xF0 else 4
+        if len(buf) < need:
+            return None, 0
+        try:
+            return ("char", bytes(buf[:need]).decode("utf-8")), need
+        except UnicodeDecodeError:
+            return ("ignore",), 1
+
+
+_CONTINUE = object()
+
+
+class Picker:
+    def __init__(self, store: Store, initial_query: str = "",
+                 initial_buffer: str = ""):
+        self.store = store
+        self.query = initial_query or ""
+        self.initial_buffer = initial_buffer or ""
+        self.selected = 0
+        self.matches: list = []
+        self._start = 0
+        self._message = ""
+        self._prev_lines = 0
+        self._refresh()
+
+    # -- state --------------------------------------------------------------
+    def _refresh(self):
+        self.matches = self.store.search(self.query)
+        if self.selected >= len(self.matches):
+            self.selected = max(0, len(self.matches) - 1)
+
+    def _visible_count(self, rows: int = 24) -> int:
+        # header lines + query + hint (+ optional current-line line)
+        fixed = 4 + (1 if self.initial_buffer.strip() else 0)
+        return max(1, min(15, rows - fixed))
+
+    def _handle(self, event):
+        """Returns _CONTINUE, ('cancel', None), or (mode, entry)."""
+        kind = event[0]
+        if kind == "char":
+            self.query += event[1]
+            self.selected = 0
+            self._message = ""
+            self._refresh()
+        elif kind == "backspace":
+            self.query = self.query[:-1]
+            self.selected = 0
+            self._message = ""
+            self._refresh()
+        elif kind == "delete_word":
+            self.query = re.sub(r"\s*\S+\s*$", "", self.query)
+            self.selected = 0
+            self._refresh()
+        elif kind == "clear_query":
+            self.query = ""
+            self.selected = 0
+            self._refresh()
+        elif kind == "up":
+            if self.matches:
+                self.selected = max(0, self.selected - 1)
+        elif kind == "down":
+            if self.matches:
+                self.selected = min(len(self.matches) - 1, self.selected + 1)
+        elif kind == "pageup":
+            self.selected = max(0, self.selected - 10)
+        elif kind == "pagedown":
+            if self.matches:
+                self.selected = min(len(self.matches) - 1, self.selected + 10)
+        elif kind == "home":
+            self.selected = 0
+        elif kind == "end":
+            if self.matches:
+                self.selected = len(self.matches) - 1
+        elif kind in ("enter", "replace"):
+            if not self.matches:
+                return _CONTINUE
+            entry = self.matches[self.selected]
+            self.store.record_use(entry["id"])
+            entry = self.store.get(entry["id"])
+            return ("append" if kind == "enter" else "replace", entry)
+        elif kind == "save_query":
+            text = self.query.strip()
+            if text:
+                kws = merge_keywords(suggest_keywords(text), parse_keywords(text))
+                entry, created = self.store.add(text, kws)
+                self._message = (f"saved #{entry['id']}: {text} "
+                                 "— press Enter to insert it")
+                self._refresh()
+                for i, match in enumerate(self.matches):
+                    if match["id"] == entry["id"]:
+                        self.selected = i
+                        break
+                if not created:
+                    self._message = (f"already saved as #{entry['id']} "
+                                      "— press Enter to insert it")
+        elif kind == "cancel":
+            return ("cancel", None)
+        return _CONTINUE
+
+    # -- rendering -------------------------------------------------------------
+    def _frame_lines(self, cols: int, rows: int) -> list:
+        visible = self._visible_count(rows)
+        if self.selected < self._start:
+            self._start = self.selected
+        if self.selected >= self._start + visible:
+            self._start = self.selected - visible + 1
+        max_start = max(0, len(self.matches) - visible)
+        self._start = min(self._start, max_start)
+
+        lines = []
+        title = f"command-keeper — {len(self.matches)} saved command(s)"
+        lines.append("\x1b[1m" + truncate_display(title, cols) + "\x1b[0m")
+        if self.initial_buffer.strip():
+            cur = "current line: " + self.initial_buffer.strip()
+            lines.append("\x1b[2m" + truncate_display(cur, cols) + "\x1b[0m")
+        lines.append("> " + truncate_display(self.query + "▍", max(0, cols - 2)))
+
+        window = self.matches[self._start:self._start + visible]
+        if not window:
+            if self.query.strip():
+                msg = f'  no matches for "{self.query}" — Ctrl+S saves it as a new command'
+            else:
+                msg = "  no saved commands yet — Esc, then Ctrl+S saves the line you're typing"
+            lines.append(truncate_display(msg, cols))
+        for entry in window:
+            kws = ",".join(entry.get("keywords", [])) or "-"
+            plain = f"#{entry['id']} [{kws}] {entry['command']}"
+            plain = truncate_display(plain, max(0, cols - 3))
+            if entry["id"] == self.matches[self.selected]["id"] and \
+                    self._start + window.index(entry) == self.selected:
+                padded = plain + " " * max(0, cols - 3 - display_width(plain))
+                lines.append("› " + "\x1b[7m" + padded + "\x1b[0m")
+            else:
+                lines.append("  " + plain)
+        if len(self.matches) > visible:
+            lines.append(truncate_display(
+                f"  … showing {self._start + 1}–{self._start + len(window)} "
+                f"of {len(self.matches)}", cols))
+        hint = self._message or (
+            "type to filter · ↑/↓ move · Enter appends to your line · "
+            "Ctrl+T replaces it · Ctrl+S saves typed text · Esc cancels")
+        lines.append("\x1b[2m" + truncate_display(hint, cols) + "\x1b[0m")
+        return lines
+
+    def _draw(self, fd: int):
+        try:
+            size = os.get_terminal_size(fd)
+            cols, rows = size.columns, size.lines
+        except OSError:
+            cols, rows = 80, 24
+        if cols <= 0:
+            cols = 80
+        lines = self._frame_lines(cols, rows)
+        out = []
+        if self._prev_lines > 1:
+            out.append(f"\x1b[{self._prev_lines - 1}A")
+        for i, line in enumerate(lines):
+            out.append("\r\x1b[K" + line)
+            if i < len(lines) - 1:
+                out.append("\r\n")
+        # Clear any stale lines below if the frame shrank.
+        extra = self._prev_lines - len(lines)
+        for _ in range(max(0, extra)):
+            out.append("\r\n\r\x1b[K")
+        if extra > 0:
+            out.append(f"\x1b[{extra}A")
+        os.write(fd, "".join(out).encode("utf-8", "replace"))
+        self._prev_lines = len(lines)
+
+    def _finish(self, fd: int):
+        if self._prev_lines:
+            out = []
+            if self._prev_lines > 1:
+                out.append(f"\x1b[{self._prev_lines - 1}A")
+            for i in range(self._prev_lines):
+                out.append("\r\x1b[K")
+                if i < self._prev_lines - 1:
+                    out.append("\r\n")
+            if self._prev_lines > 1:
+                out.append(f"\x1b[{self._prev_lines - 1}A")
+            out.append("\r")
+            try:
+                os.write(fd, "".join(out).encode("utf-8", "replace"))
+            except OSError:
+                pass
+        self._prev_lines = 0
+
+    # -- main loops ------------------------------------------------------------
+    def run_on_tty(self, fd: int):
+        """Run the picker drawing/reading on an open tty fd."""
+        import select
+        saved = termios.tcgetattr(fd)
+        ttymod.setraw(fd, termios.TCSANOW)
+        decoder = KeyDecoder()
+        result = ("cancel", None)
+        try:
+            os.write(fd, b"\x1b[?25l")
+            while True:
+                self._draw(fd)
+                try:
+                    data = os.read(fd, 64)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                events = decoder.feed(data)
+                while decoder.pending():
+                    ready, _, _ = select.select([fd], [], [], 0.05)
+                    if not ready:
+                        events += decoder.flush()
+                        break
+                    try:
+                        more = os.read(fd, 64)
+                    except OSError:
+                        more = b""
+                    if not more:
+                        events += decoder.flush()
+                        break
+                    events += decoder.feed(more)
+                done = False
+                for event in events:
+                    outcome = self._handle(event)
+                    if outcome is not _CONTINUE:
+                        result = outcome
+                        done = True
+                        break
+                if done:
+                    break
+        except KeyboardInterrupt:
+            result = ("cancel", None)
+        finally:
+            try:
+                os.write(fd, b"\x1b[?25h")
+            except OSError:
+                pass
+            self._finish(fd)
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, saved)
+            except Exception:
+                pass
+        if result[0] == "cancel":
+            return None
+        mode, entry = result
+        return mode, entry["command"]
+
+
+def pick_fallback(store: Store, initial_query: str = ""):
+    """Non-tty picker: numbered list on stderr, choice read from stdin."""
+    query = initial_query or ""
+    while True:
+        matches = store.search(query, limit=20)
+        print("command-keeper: saved commands"
+              + (f" matching {query!r}" if query else ""), file=sys.stderr)
+        if not matches:
+            print("  (no matches)", file=sys.stderr)
+        for i, entry in enumerate(matches, 1):
+            kws = ",".join(entry.get("keywords", [])) or "-"
+            print(f"  {i}. #{entry['id']} [{kws}] {entry['command']}",
+                  file=sys.stderr)
+        try:
+            # Prompt on stderr: stdout is reserved for the selected command.
+            sys.stderr.write("command-keeper: number to insert, new search "
+                             "text, or Enter/Esc to cancel: ")
+            sys.stderr.flush()
+            line = sys.stdin.readline()
+            if line == "":
+                return None
+            choice = line.strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if choice == "" or choice.lower() in ("esc", "cancel", "quit"):
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(matches):
+            entry = matches[int(choice) - 1]
+            store.record_use(entry["id"])
+            return "append", store.get(entry["id"])["command"]
+        query = choice
+
+
+def run_picker(store: Store, initial_query: str = "", initial_buffer: str = ""):
+    """Returns (mode, command) or None if cancelled/unavailable."""
+    if termios is not None:
+        try:
+            fd = os.open("/dev/tty", os.O_RDWR)
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                if os.isatty(fd):
+                    picker = Picker(store, initial_query, initial_buffer)
+                    return picker.run_on_tty(fd)
+            finally:
+                os.close(fd)
+    return pick_fallback(store, initial_query)
+
+
+# --------------------------------------------------------------------------
+# CLI presentation
+# --------------------------------------------------------------------------
+
+def format_entry_brief(entry: dict) -> str:
+    kws = ",".join(entry.get("keywords", [])) or "-"
+    return f"#{entry['id']} [{kws}] {entry['command']}"
+
+
+def print_entry_table(entries: list):
+    if not entries:
+        print("No saved commands. Type a command, press Ctrl+S to save it, "
+              "or run: command-keeper save \"ls -la\" --keywords shell,files")
+        return
+    id_w = max(2, max(len(str(e["id"])) for e in entries))
+    kw_strs = [truncate_display(",".join(e.get("keywords", [])) or "-", 48)
+               for e in entries]
+    kw_w = max(8, max(len(s) for s in kw_strs))
+    uses_w = max(4, max(len(str(e.get("use_count", 0))) for e in entries))
+    width = shutil.get_terminal_size().columns
+
+    def render(text):
+        line = truncate_display(text, width)
+        print(line)
+
+    render(f"{'ID':>{id_w}}  {'KEYWORDS':<{kw_w}}  {'USES':>{uses_w}}  COMMAND")
+    render(f"{'-' * id_w}  {'-' * kw_w}  {'-' * uses_w}  {'-' * 7}")
+    for entry, kw in zip(entries, kw_strs):
+        render(f"{entry['id']:>{id_w}}  {kw:<{kw_w}}  "
+               f"{entry.get('use_count', 0):>{uses_w}}  {entry['command']}")
+
+
+def print_entry_detail(entry: dict):
+    print(f"#{entry['id']}")
+    print(f"command:    {entry['command']}")
+    print(f"keywords:   {', '.join(entry.get('keywords', [])) or '(none)'}")
+    print(f"uses:       {entry.get('use_count', 0)}")
+    print(f"created:    {entry.get('created_at') or '-'}")
+    print(f"last used:  {entry.get('last_used_at') or '-'}")
+    print(f"updated:    {entry.get('updated_at') or '-'}")
+
+
+def confirm(prompt: str) -> bool:
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in ("y", "yes")
+
+
+# --------------------------------------------------------------------------
+# CLI subcommands
+# --------------------------------------------------------------------------
+
+def cmd_save(store: Store, args) -> int:
+    command = " ".join(args.command).strip() if args.command else ""
+    if not command:
+        if sys.stdin.isatty():
+            line = read_line_from_tty("\ncommand-keeper: command to save: ")
+            if line is None or not line.strip():
+                print("command-keeper: cancelled (no command given)",
+                      file=sys.stderr)
+                return 130
+            command = line.strip()
+        else:
+            print("command-keeper: error: no command given. "
+                  "Usage: command-keeper save \"ls -la\" [--keywords a,b]",
+                  file=sys.stderr)
+            return 2
+    try:
+        command = normalize_command(command)
+    except ValueError as exc:
+        print(f"command-keeper: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.keywords is not None:
+        keywords = parse_keywords(args.keywords)
+        if args.auto_keywords:
+            keywords = merge_keywords(keywords, suggest_keywords(command))
+    elif args.no_prompt:
+        keywords = suggest_keywords(command) if args.auto_keywords else []
+    elif sys.stdin.isatty():
+        prompted = prompt_for_keywords(command)
+        if prompted is None:
+            print("\ncommand-keeper: save cancelled", file=sys.stderr)
+            return 130
+        keywords = prompted
+    else:
+        keywords = suggest_keywords(command) if args.auto_keywords else []
+
+    entry, created = store.add(command, keywords)
+    if args.json:
+        print(json.dumps(entry, indent=2, ensure_ascii=False))
+    else:
+        verb = "Saved" if created else "Already saved (keywords merged)"
+        kws = ", ".join(entry.get("keywords", [])) or "(none)"
+        print(f"{verb} #{entry['id']} [{kws}] {entry['command']}")
+    return 0
+
+
+def cmd_list(store: Store, args) -> int:
+    entries = store.all()
+    for kw in (args.keyword or []):
+        wanted = parse_keywords(kw)
+        if wanted:
+            entries = [e for e in entries if wanted[0] in e.get("keywords", [])]
+    if args.sort == "recent":
+        entries.sort(key=lambda e: (parse_timestamp(e.get("created_at")), e["id"]),
+                     reverse=True)
+    elif args.sort == "used":
+        entries.sort(key=lambda e: (-e.get("use_count", 0),
+                                    parse_timestamp(e.get("last_used_at")) * -1,
+                                    e["id"]))
+    if args.limit:
+        entries = entries[:args.limit]
+    if args.json:
+        print(json.dumps(entries, indent=2, ensure_ascii=False))
+    else:
+        print_entry_table(entries)
+    return 0
+
+
+def cmd_search(store: Store, args) -> int:
+    query = " ".join(args.query or [])
+    results = store.search(query, limit=args.limit)
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    elif not results:
+        print(f"No saved commands match {query!r}. "
+              "Save one with Ctrl+S or: command-keeper save \"...\" --keywords ...")
+    else:
+        print_entry_table(results)
+    return 0
+
+
+def cmd_show(store: Store, args) -> int:
+    entry = store.get(args.id)
+    if args.json:
+        print(json.dumps(entry, indent=2, ensure_ascii=False))
+    else:
+        print_entry_detail(entry)
+    return 0
+
+
+def cmd_pick(store: Store, args) -> int:
+    query = " ".join(args.query or []) or args.query_text or ""
+    result = run_picker(store, initial_query=query,
+                        initial_buffer=args.initial_buffer or "")
+    if result is None:
+        print("command-keeper: selection cancelled", file=sys.stderr)
+        return 130
+    mode, command = result
+    if args.output:
+        path = Path(args.output).expanduser()
+        if path.parent and str(path.parent) not in ("", "."):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{mode}\n{command}\n", encoding="utf-8")
+    else:
+        print(command)
+    return 0
+
+
+def cmd_tag(store: Store, args) -> int:
+    entry = store.tag(args.id, args.keywords)
+    print_entry_detail(entry)
+    return 0
+
+
+def cmd_untag(store: Store, args) -> int:
+    entry = store.untag(args.id, args.keywords)
+    print_entry_detail(entry)
+    return 0
+
+
+def cmd_keywords(store: Store, args) -> int:
+    counts: dict = {}
+    for entry in store.all():
+        for kw in entry.get("keywords", []):
+            counts[kw] = counts.get(kw, 0) + 1
+    items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    if args.json:
+        print(json.dumps([{"keyword": k, "count": c} for k, c in items], indent=2))
+    elif not items:
+        print("No keywords yet. Add some with Ctrl+S, "
+              "'command-keeper save ... --keywords a,b' or 'command-keeper tag <id> <kw>'.")
+    else:
+        kw_w = max(len(k) for k, _ in items)
+        for kw, count in items:
+            print(f"{kw:<{kw_w}}  {count}")
+    return 0
+
+
+def cmd_rename_keyword(store: Store, args) -> int:
+    changed = store.rename_keyword(args.old, args.new)
+    new_kw = parse_keywords(args.new)[0]
+    print(f"Renamed keyword on {changed} command(s); "
+          f"{changed} now use '{new_kw}'.")
+    return 0
+
+
+def cmd_edit(store: Store, args) -> int:
+    entry = store.get(args.id)
+    if args.command is not None or args.keywords is not None:
+        entry = store.update(
+            entry["id"],
+            command=args.command,
+            keywords=parse_keywords(args.keywords) if args.keywords is not None else None)
+        print_entry_detail(entry)
+        return 0
+    editor = os.environ.get("EDITOR") or shutil.which("vi") or "vi"
+    fd, name = tempfile.mkstemp(prefix="command-keeper-edit-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"command: {entry['command']}\n")
+            fh.write(f"keywords: {', '.join(entry.get('keywords', []))}\n")
+            fh.write("# Edit the two lines above, then save and quit.\n")
+            fh.write("# 'command:' may continue on following lines until 'keywords:'.\n")
+        rc = subprocess.call(shlex.split(editor) + [name])
+        if rc != 0:
+            print("command-keeper: editor exited non-zero; no changes made",
+                  file=sys.stderr)
+            return 1
+        text = Path(name).read_text(encoding="utf-8", errors="replace")
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+    command_lines: list = []
+    keywords_line = None
+    section = None
+    for raw in text.splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        if raw.startswith("command:"):
+            section = "command"
+            value = raw[len("command:"):]
+            command_lines = [value[1:] if value.startswith(" ") else value]
+        elif raw.startswith("keywords:"):
+            section = "keywords"
+            value = raw[len("keywords:"):]
+            keywords_line = value.strip()
+        elif section == "command":
+            command_lines.append(raw)
+        elif section == "keywords" and keywords_line is not None:
+            keywords_line = (keywords_line + " " + raw.strip()).strip()
+    new_command = "\n".join(command_lines).strip()
+    if not new_command:
+        print("command-keeper: error: edited command is empty; no changes made",
+              file=sys.stderr)
+        return 2
+    entry = store.update(entry["id"], command=new_command,
+                         keywords=parse_keywords(keywords_line or ""))
+    print_entry_detail(entry)
+    return 0
+
+
+def cmd_delete(store: Store, args) -> int:
+    entries: list = []
+    if args.last:
+        all_entries = store.all()
+        if not all_entries:
+            print("No saved commands to delete.")
+            return 0
+        entries = [max(all_entries, key=lambda e: e["id"])]
+    elif args.keyword:
+        entries = store.by_keyword(args.keyword)
+        if not entries:
+            print(f"No saved commands have keyword '{args.keyword}'.")
+            return 0
+    elif args.ids:
+        seen = set()
+        for ref in args.ids:
+            entry = store.get(ref)
+            if entry["id"] not in seen:
+                seen.add(entry["id"])
+                entries.append(entry)
+    else:
+        print("command-keeper: error: give an #id, --last, or --keyword",
+              file=sys.stderr)
+        return 2
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("command-keeper: refusing to delete without confirmation "
+                  "when not attached to a terminal; pass --yes", file=sys.stderr)
+            return 2
+        for entry in entries:
+            print("  " + format_entry_brief(entry))
+        if not confirm(f"command-keeper: delete {len(entries)} saved "
+                       "command(s)? [y/N] "):
+            print("command-keeper: cancelled, nothing deleted")
+            return 0
+    deleted = store.delete([e["id"] for e in entries])
+    for entry in deleted:
+        print(f"Deleted #{entry['id']} [{','.join(entry.get('keywords', []))}] "
+              f"{entry['command']}")
+    return 0
+
+
+def cmd_stats(store: Store, args) -> int:
+    entries = store.all()
+    counts: dict = {}
+    for entry in entries:
+        for kw in entry.get("keywords", []):
+            counts[kw] = counts.get(kw, 0) + 1
+    total_uses = sum(e.get("use_count", 0) for e in entries)
+    print(f"saved commands:  {len(entries)}")
+    print(f"distinct keywords: {len(counts)}")
+    print(f"total recalls:   {total_uses}")
+    if entries:
+        top = sorted(entries, key=lambda e: (-e.get("use_count", 0), e["id"]))[:5]
+        print("\nmost recalled:")
+        for entry in top:
+            print(f"  {entry.get('use_count', 0):>5}  " + format_entry_brief(entry))
+    if counts:
+        top_kw = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        print("\nmost used keywords:")
+        for kw, count in top_kw:
+            print(f"  {count:>5}  {kw}")
+    print(f"\nstore: {store.path}")
+    return 0
+
+
+def cmd_export(store: Store, args) -> int:
+    data = store.load()
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if args.output and args.output != "-":
+        path = Path(args.output).expanduser()
+        if path.parent and str(path.parent) not in ("", "."):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        print(f"Exported {len(data['commands'])} command(s) to {path}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_import(store: Store, args) -> int:
+    if args.input == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(args.input).expanduser().read_text(encoding="utf-8")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        print(f"command-keeper: error: import file is not valid JSON ({exc})",
+              file=sys.stderr)
+        return 2
+    added, merged = store.import_data(data)
+    print(f"Imported {added} new command(s), merged keywords into {merged} existing.")
+    return 0
+
+
+def find_shell_snippet(shell: str):
+    ext = SHELL_EXTS[shell]
+    filename = f"command-keeper.{ext}"
+    candidates = []
+    cfg = os.environ.get("COMMAND_KEEPER_CONFIG_DIR")
+    if cfg:
+        candidates.append(Path(cfg).expanduser() / filename)
+    exe_dir = Path(__file__).resolve().parent
+    candidates.append(exe_dir / "shell" / filename)
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    cfg_base = Path(xdg_cfg).expanduser() if xdg_cfg else Path.home() / ".config"
+    candidates.append(cfg_base / "command-keeper" / filename)
+    candidates.append(exe_dir.parent / "share" / "command-keeper" / filename)
+    candidates.append(exe_dir / filename)
+    candidates.append(Path.home() / ".config" / "command-keeper" / filename)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def cmd_shell_init(store: Store, args) -> int:
+    path = find_shell_snippet(args.shell)
+    if path is None:
+        print(f"command-keeper: error: no {args.shell} snippet found. "
+              "Run ./install.sh from the command-keeper directory first.",
+              file=sys.stderr)
+        return 1
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Argument parsing / entry point
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="command-keeper",
+        description="Save shell commands, organise them with keywords, "
+                    "and recall them with Ctrl+R. In your shell: Ctrl+S "
+                    "saves the line you are typing; Ctrl+R searches saved "
+                    "commands and appends the selection to your line.",
+        epilog="Shell keys: Ctrl+S save current line · Ctrl+R search & "
+               "insert (Enter appends, Ctrl+T replaces). "
+               "Run ./install.sh once to enable them.")
+    parser.add_argument("--version", action="version",
+                        version=f"command-keeper {VERSION}")
+    parser.add_argument("--store", metavar="PATH",
+                        help="path to commands.json "
+                             "(default: $COMMAND_KEEPER_FILE or "
+                             "~/.local/share/command-keeper/commands.json)")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("save", help="save a command (prompts for keywords on a tty)")
+    p.add_argument("command", nargs="*", help="the command to save")
+    p.add_argument("-k", "--keywords", action="append", metavar="KW,...",
+                   help="keywords, comma/space separated; repeatable")
+    p.add_argument("--auto-keywords", action="store_true",
+                   help="derive keywords from the command (e.g. docker, compose)")
+    p.add_argument("--no-prompt", action="store_true",
+                   help="never prompt for keywords")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_save)
+
+    p = sub.add_parser("list", help="list saved commands")
+    p.add_argument("--keyword", action="append", metavar="KW",
+                   help="only commands with this keyword; repeatable")
+    p.add_argument("--sort", choices=("id", "recent", "used"), default="id")
+    p.add_argument("--limit", type=int)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("search", help="search saved commands (non-interactive)")
+    p.add_argument("query", nargs="*")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("show", help="show one saved command")
+    p.add_argument("id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("pick", help="interactive picker: print the selected command")
+    p.add_argument("query", nargs="*", help="initial search text")
+    p.add_argument("--query-text", dest="query_text", default="",
+                   help="initial search text")
+    p.add_argument("--initial-buffer", default="",
+                   help="the shell line being edited (shown for context)")
+    p.add_argument("--output", metavar="FILE",
+                   help="write '<mode>\\n<command>' to FILE (used by shell widgets)")
+    p.set_defaults(func=cmd_pick)
+
+    p = sub.add_parser("tag", help="add keywords to a saved command")
+    p.add_argument("id")
+    p.add_argument("keywords", nargs="+")
+    p.set_defaults(func=cmd_tag)
+
+    p = sub.add_parser("untag", help="remove keywords from a saved command")
+    p.add_argument("id")
+    p.add_argument("keywords", nargs="+")
+    p.set_defaults(func=cmd_untag)
+
+    p = sub.add_parser("keywords", help="list keywords with counts")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_keywords)
+
+    p = sub.add_parser("rename-keyword", help="rename a keyword everywhere")
+    p.add_argument("old")
+    p.add_argument("new")
+    p.set_defaults(func=cmd_rename_keyword)
+
+    p = sub.add_parser("edit", help="edit a saved command and/or its keywords")
+    p.add_argument("id")
+    p.add_argument("--command", help="new command text")
+    p.add_argument("-k", "--keywords", action="append", metavar="KW,...",
+                   help="replace keywords; repeatable")
+    p.set_defaults(func=cmd_edit)
+
+    p = sub.add_parser("delete", help="delete saved command(s) by #id, --last, or --keyword")
+    p.add_argument("ids", nargs="*")
+    p.add_argument("--last", action="store_true", help="delete the most recently saved")
+    p.add_argument("--keyword", metavar="KW", help="delete all commands with this keyword")
+    p.add_argument("-y", "--yes", action="store_true", help="skip confirmation")
+    p.set_defaults(func=cmd_delete)
+
+    p = sub.add_parser("stats", help="store statistics")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("export", help="export all commands as JSON")
+    p.add_argument("output", nargs="?", default="-",
+                   help="output file (default: stdout)")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("import", help="import commands from a JSON export (merges)")
+    p.add_argument("input", help="input file, or - for stdin")
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("shell-init", help="print the shell integration snippet")
+    p.add_argument("shell", choices=sorted(SHELL_EXTS))
+    p.set_defaults(func=cmd_shell_init)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        print("\nIn your shell: Ctrl+S saves the line you are typing; "
+              "Ctrl+R searches saved commands and inserts one into your line.")
+        return 0
+    store = Store(args.store)
+    try:
+        return args.func(store, args)
+    except StoreError as exc:
+        print(f"command-keeper: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyError as exc:
+        print(f"command-keeper: error: {exc.args[0] if exc.args else exc}",
+              file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"command-keeper: error: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, BrokenPipeError) as exc:
+        print(f"command-keeper: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\ncommand-keeper: cancelled", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.exit(1)
